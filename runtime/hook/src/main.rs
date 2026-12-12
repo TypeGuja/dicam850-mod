@@ -239,10 +239,10 @@ pub unsafe extern "C" fn dicam_cfg_apply() {
         let vp = vu.as_mut_ptr() as *mut u32;
         let mut i = 0usize;
         while i < n {
-            // only "mode=" lines carry numbers we use (key letters are skipped by
-            // parse_nums, which reads the decimals that follow)
-            if (i == 0 || *buf.add(i - 1) == b'\n') && i + 1 < n
-                && *buf.add(i) == b'm' && *buf.add(i + 1) == b'o'
+            // `mod` is the compact discriminator for mode lines.  In particular,
+            // `motion=` must not be parsed as a recording-mode directive.
+            if (i == 0 || *buf.add(i - 1) == b'\n') && i + 2 < n
+                && *buf.add(i) == b'm' && *buf.add(i + 1) == b'o' && *buf.add(i + 2) == b'd'
             {
                 let c = parse_nums(buf, n, i, vp);
                 if c >= 4 {

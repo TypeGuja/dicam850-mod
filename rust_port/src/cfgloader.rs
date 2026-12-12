@@ -1,111 +1,300 @@
-//! Runtime SD-card config loader for the DiCam 850 (injected firmware hook).
+//! Strict, allocation-free parser for `DICAM.CFG` and its recording policy.
 //!
-//! Reads `G:\DICAM.CFG` (plain `key=value` text) at settings-apply time and
-//! patches live firmware tables in RAM. No file / bad value -> no-op.
-//! Written panic-free with raw pointers (no slice bounds checks) so the
-//! compiled .text is small and self-contained — no panic handler, no .rodata.
-//! Compiled for `armv7a-none-eabihf`; position-independent (firmware entry
-//! points are absolute constants in the literal pool, strings built on the
-//! stack), so the bytes can be copied into free image space and reached by a
-//! redirected `BL`.
-#![allow(clippy::missing_safety_doc)]
+//! This is deliberately independent from firmware addresses and file-system calls.
+//! The current injected hook, and the replacement Rust firmware, can both feed it a
+//! byte slice and apply the resulting settings to their own mode table. Keeping the
+//! policy here makes malformed SD-card input harmless and host-testable.
 
-// ---- fixed firmware addresses (rev4 2023-04-22) ----
-const FS_READ: usize = 0x40689068; // fsSimpleRead(path, buf, size) -> i32 bytecount
-const BUF: usize = 0x409ffb00; // scratch in the 16 KB zero gap @0x409ffa83
-const BUF_LEN: u32 = 2048;
+/// Maximum number of recognised recording-mode directives kept from one config.
+pub const MAX_MODE_OVERRIDES: usize = 10;
+/// DiCam 850 exposes four relevant video frame rates: 30, 60, 120 and 240 fps.
+pub const MAX_ISO_CAPS: usize = 4;
+pub const MIN_BITRATE_MBIT: u32 = 10;
+pub const MAX_BITRATE_MBIT: u32 = 160;
+pub const MIN_ISO: u32 = 100;
+pub const MAX_ISO: u32 = 6400;
 
-const MODE_TABLE: usize = 0x409aa060; // video-mode table, 0x40-byte records
-const MODE_STRIDE: usize = 0x40;
-const N_MODES: usize = 10;
-const OFF_W: usize = 0x00; // u16
-const OFF_H: usize = 0x02; // u16
-const OFF_FPS: usize = 0x0c; // u32
-const OFF_BR: usize = 0x14; // u32 (High-preset Mbit)
+/// A mutable video-mode entry. The adapter for stock firmware maps its live table
+/// to this representation; the Rust replacement owns the entries directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoMode {
+    pub width: u16,
+    pub height: u16,
+    pub fps: u16,
+    pub bitrate_mbit: u32,
+}
 
-type FsRead = extern "C" fn(*const u8, *mut u8, u32) -> i32;
+/// One accepted `mode=WIDTH,FPS,BITRATE,CROP[,MAXISO]` directive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModeOverride {
+    pub width: u16,
+    pub fps: u16,
+    /// Zero preserves the firmware's current bitrate.
+    pub bitrate_mbit: u32,
+    /// Zero preserves height. 100..299 means aspect ×100, >=300 means height.
+    pub crop: u32,
+    pub max_iso: Option<u16>,
+}
 
-/// Scan `n` bytes at `buf` for `key` (len `klen`); return the unsigned decimal
-/// that follows it, or `u32::MAX` if not found / no digits. Pure pointer math,
-/// no bounds-checked indexing (so no panic paths).
-unsafe fn find_val(buf: *const u8, n: usize, key: *const u8, klen: usize) -> u32 {
-    if klen == 0 || n < klen {
-        return u32::MAX;
-    }
-    let mut i = 0usize;
-    while i + klen <= n {
-        let mut k = 0usize;
-        while k < klen && *buf.add(i + k) == *key.add(k) {
-            k += 1;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IsoCap {
+    pub fps: u16,
+    pub iso: u16,
+}
+
+/// Parsed config. Invalid lines are ignored so one typo cannot prevent recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuntimeConfig {
+    modes: [Option<ModeOverride>; MAX_MODE_OVERRIDES],
+    mode_count: usize,
+}
+
+impl RuntimeConfig {
+    pub const fn empty() -> Self {
+        Self {
+            modes: [None; MAX_MODE_OVERRIDES],
+            mode_count: 0,
         }
-        if k == klen {
-            let mut j = i + klen;
-            let mut v: u32 = 0;
-            let mut have = false;
-            while j < n {
-                let c = *buf.add(j);
-                if c < b'0' || c > b'9' {
-                    break;
+    }
+
+    pub fn mode_overrides(&self) -> &[Option<ModeOverride>; MAX_MODE_OVERRIDES] {
+        &self.modes
+    }
+
+    /// Apply only directives that identify an actual camera mode. This prevents a
+    /// typo such as `mode=9999,...,800` from setting an unrelated FPS ISO cap.
+    /// Later lines win for both mode values and the shared per-FPS ISO cap.
+    pub fn apply_to_modes(&self, modes: &mut [VideoMode]) -> [Option<IsoCap>; MAX_ISO_CAPS] {
+        let mut caps = [None; MAX_ISO_CAPS];
+        let mut i = 0;
+        while i < self.mode_count {
+            let Some(directive) = self.modes[i] else {
+                break;
+            };
+            if let Some(mode) = modes
+                .iter_mut()
+                .find(|m| m.width == directive.width && m.fps == directive.fps)
+            {
+                if (MIN_BITRATE_MBIT..=MAX_BITRATE_MBIT).contains(&directive.bitrate_mbit) {
+                    mode.bitrate_mbit = directive.bitrate_mbit;
                 }
-                v = v.wrapping_mul(10).wrapping_add((c - b'0') as u32);
-                have = true;
-                j += 1;
+                if let Some(height) = crop_height(mode.width, mode.height, directive.crop) {
+                    mode.height = height;
+                }
+                if let Some(iso) = directive.max_iso {
+                    upsert_cap(
+                        &mut caps,
+                        IsoCap {
+                            fps: directive.fps,
+                            iso,
+                        },
+                    );
+                }
             }
-            if have {
-                return v;
-            }
+            i += 1;
         }
-        i += 1;
+        caps
     }
-    u32::MAX
 }
 
-/// Base address of the mode record matching width `w` @ fps `fps`, or 0.
-unsafe fn mode_rec(w: u16, fps: u32) -> usize {
-    let mut i = 0usize;
-    while i < N_MODES {
-        let base = MODE_TABLE + i * MODE_STRIDE;
-        if core::ptr::read_volatile((base + OFF_W) as *const u16) == w
-            && core::ptr::read_volatile((base + OFF_FPS) as *const u32) == fps
-        {
-            return base;
+/// Parse a file up to 8192 bytes. Lines must begin exactly with `mode=`;
+/// `motion=`, leading whitespace, and text containing digits do not count.
+pub fn parse_config(input: &[u8]) -> RuntimeConfig {
+    const MAX_CFG_BYTES: usize = 8192;
+    let mut out = RuntimeConfig::empty();
+    let input = &input[..input.len().min(MAX_CFG_BYTES)];
+    for raw_line in input.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if let Some(entry) = parse_line(line) {
+            if out.mode_count < MAX_MODE_OVERRIDES {
+                out.modes[out.mode_count] = Some(entry);
+                out.mode_count += 1;
+            }
         }
-        i += 1;
     }
-    0
+    out
 }
 
-#[no_mangle]
-pub extern "C" fn dicam_cfg_apply() {
-    unsafe {
-        // "G:\DICAM.CFG\0" built on the stack
-        let path: [u8; 13] = [71, 58, 92, 68, 73, 67, 65, 77, 46, 67, 70, 71, 0];
-        let fsread: FsRead = core::mem::transmute::<usize, FsRead>(FS_READ);
-        let n = fsread(path.as_ptr(), BUF as *mut u8, BUF_LEN);
-        if n <= 0 {
-            return;
+fn parse_line(line: &[u8]) -> Option<ModeOverride> {
+    let line = line.split(|&b| b == b'#').next()?;
+    let values = line.strip_prefix(b"mode=")?;
+    let mut fields = [0u32; 5];
+    let mut count = 0usize;
+    for field in values.split(|&b| b == b',') {
+        if count == fields.len() {
+            return None;
         }
-        let n = n as usize;
+        fields[count] = parse_u32(trim_ascii(field))?;
+        count += 1;
+    }
+    if (count != 4 && count != 5) || fields[0] > u16::MAX as u32 || fields[1] > u16::MAX as u32 {
+        return None;
+    }
+    let max_iso = match count {
+        4 => None,
+        5 if fields[4] == 0 => None,
+        5 if (MIN_ISO..=MAX_ISO).contains(&fields[4]) => Some(fields[4] as u16),
+        _ => return None,
+    };
+    Some(ModeOverride {
+        width: fields[0] as u16,
+        fps: fields[1] as u16,
+        bitrate_mbit: fields[2],
+        crop: fields[3],
+        max_iso,
+    })
+}
 
-        // bitrate4k=NN  -> 4K30 (2160@30) High-preset Mbit  (10..=200)
-        let k_br: [u8; 10] = *b"bitrate4k=";
-        let v = find_val(BUF as *const u8, n, k_br.as_ptr(), 10);
-        if v >= 10 && v <= 200 {
-            let base = mode_rec(3840, 30);
-            if base != 0 {
-                core::ptr::write_volatile((base + OFF_BR) as *mut u32, v);
-            }
-        }
+fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
+    while matches!(bytes.first(), Some(b' ' | b'\t')) {
+        bytes = &bytes[1..];
+    }
+    while matches!(bytes.last(), Some(b' ' | b'\t')) {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
+}
 
-        // aspect4k=NNN  (ratio x100, e.g. 235) -> crop 4K30 height  (100..=300)
-        let k_ar: [u8; 9] = *b"aspect4k=";
-        let ar = find_val(BUF as *const u8, n, k_ar.as_ptr(), 9);
-        if ar >= 100 && ar <= 300 {
-            let base = mode_rec(3840, 30);
-            if base != 0 {
-                let h = (((3840u32 * 100 / ar) / 16) * 16) as u16;
-                core::ptr::write_volatile((base + OFF_H) as *mut u16, h);
-            }
+fn parse_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut n = 0u32;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
         }
+        n = n.checked_mul(10)?.checked_add((byte - b'0') as u32)?;
+    }
+    Some(n)
+}
+
+fn crop_height(width: u16, current_height: u16, crop: u32) -> Option<u16> {
+    if crop < 100 {
+        return None;
+    }
+    let height = if crop < 300 {
+        width as u32 * 100 / crop
+    } else {
+        crop
+    } & !15;
+    (height >= 240 && height <= current_height as u32 && height <= u16::MAX as u32)
+        .then_some(height as u16)
+}
+
+fn upsert_cap(caps: &mut [Option<IsoCap>; MAX_ISO_CAPS], cap: IsoCap) {
+    if let Some(existing) = caps
+        .iter_mut()
+        .find(|slot| slot.map(|x| x.fps) == Some(cap.fps))
+    {
+        *existing = Some(cap);
+    } else if let Some(empty) = caps.iter_mut().find(|slot| slot.is_none()) {
+        *empty = Some(cap);
+    }
+}
+
+/// Recording-medium class used by the safety policy. `Unknown` deliberately gets
+/// a conservative limit; callers can warn rather than silently corrupt recordings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageClass {
+    Unknown,
+    Class10,
+    U3V30,
+    V60,
+    V90,
+}
+
+pub fn recommended_bitrate_limit(storage: StorageClass) -> u32 {
+    match storage {
+        StorageClass::Unknown | StorageClass::Class10 => 30,
+        StorageClass::U3V30 => 80,
+        StorageClass::V60 => 120,
+        StorageClass::V90 => MAX_BITRATE_MBIT,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MODES: [VideoMode; 4] = [
+        VideoMode {
+            width: 3840,
+            height: 2160,
+            fps: 30,
+            bitrate_mbit: 60,
+        },
+        VideoMode {
+            width: 3840,
+            height: 2160,
+            fps: 60,
+            bitrate_mbit: 75,
+        },
+        VideoMode {
+            width: 1920,
+            height: 1080,
+            fps: 120,
+            bitrate_mbit: 40,
+        },
+        VideoMode {
+            width: 1280,
+            height: 720,
+            fps: 240,
+            bitrate_mbit: 38,
+        },
+    ];
+
+    #[test]
+    fn strict_mode_prefix_and_comments() {
+        let cfg = parse_config(
+            b"motion=3840,30,90,235,800\n mode=3840,60,90,235\nmode=3840,30,90,235,800 # 1080p\n",
+        );
+        assert_eq!(cfg.mode_overrides()[0].unwrap().fps, 30);
+        assert!(cfg.mode_overrides()[1].is_none());
+    }
+
+    #[test]
+    fn rejects_overflow_and_bad_field_count() {
+        let cfg = parse_config(b"mode=3840,30,999999999999999999,0\nmode=3840,30,60\n");
+        assert!(cfg.mode_overrides().iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn only_real_modes_create_iso_caps_and_later_value_wins() {
+        let cfg = parse_config(b"mode=9999,30,60,0,400\nmode=3840,30,70,235,800\nmode=3840,30,60,0,400\nmode=3840,60,90,0,1600\nmode=1920,120,40,0,800\nmode=1280,240,38,0,400\n");
+        let mut modes = MODES;
+        let caps = cfg.apply_to_modes(&mut modes);
+        assert_eq!(
+            modes[0],
+            VideoMode {
+                width: 3840,
+                height: 1632,
+                fps: 30,
+                bitrate_mbit: 60
+            }
+        );
+        assert_eq!(
+            caps,
+            [
+                Some(IsoCap { fps: 30, iso: 400 }),
+                Some(IsoCap { fps: 60, iso: 1600 }),
+                Some(IsoCap { fps: 120, iso: 800 }),
+                Some(IsoCap { fps: 240, iso: 400 })
+            ]
+        );
+    }
+
+    #[test]
+    fn crop_cannot_enlarge_or_break_macroblock_alignment() {
+        assert_eq!(crop_height(3840, 2160, 235), Some(1632));
+        assert_eq!(crop_height(3840, 2160, 2300), None);
+        assert_eq!(crop_height(1920, 1080, 185), Some(1024));
+    }
+
+    #[test]
+    fn storage_policy_stays_conservative() {
+        assert_eq!(recommended_bitrate_limit(StorageClass::Unknown), 30);
+        assert_eq!(recommended_bitrate_limit(StorageClass::U3V30), 80);
+        assert_eq!(recommended_bitrate_limit(StorageClass::V90), 160);
     }
 }

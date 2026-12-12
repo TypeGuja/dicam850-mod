@@ -7,6 +7,9 @@
 //! next to the mode switch, the EXPOSURE.BIN index -> lines tables.
 #![cfg_attr(not(test), no_std)]
 pub mod cfgloader;
+pub mod camera;
+pub mod recording;
+pub mod runtime;
 
 pub mod ae;
 mod ae_iq;

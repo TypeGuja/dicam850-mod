@@ -18,7 +18,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 BRN = sys.argv[2] if len(sys.argv) > 2 else os.path.join(ROOT, "patches", "SPHOST_rtcfg9.BRN")
 CHART = open(os.path.join(ROOT, "firmware", "rev4_rores", "RO_RES", "IQ", "AEPCHART60HZ30F_AUTO.BIN"), "rb").read()
-IMG = open(BRN, "rb").read()[0x4B8120:]
+_brn = open(BRN, "rb").read()
+IMG = _brn[struct.unpack_from("<I", _brn, 0x1C)[0]:]
 
 FS_READ_EX, FREE = 0x406890E8, 0x40733CA4
 MODE_TABLE, CHART_BUF, AE_CTX = 0x409AA060, 0x40A2DE60, 0x40A6B7B4
@@ -296,6 +297,15 @@ check(captab(mc) == [(0, 0), (0, 0)], f"comment digits ignored, no ISO cap {capt
 check(modes(mc.uc)[(1920, 60)] == (m0[(1920, 60)][0], 40), "1080p60 bitrate still applied")
 check(mc.run_chart() == stock_g, "60fps chart unchanged")
 mc.finish("trailing comment")
+
+print("[5c] motion= is not a mode directive")
+# The compact hook must not treat the `mo` prefix of an unrelated setting as
+# mode data.  The old two-character discriminator applied 60 Mbit here.
+mc = Machine(b"motion=3840,30,60,235\n", fps=30)
+mc.run_pv()
+check(modes(mc.uc) == m0, "motion directive ignored")
+check(captab(mc) == [(0, 0), (0, 0)], "motion directive created no ISO cap")
+mc.finish("motion prefix")
 
 print("[6] oversized file (>8192 B) is ignored but still freed")
 mc = Machine(b"mode=3840,30,90,235\n" + b"#" * 9000, fps=30)

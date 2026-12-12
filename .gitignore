@@ -9,3 +9,9 @@ __pycache__/
 *.apk
 *.elf
 *.pkl
+
+# Locally extracted proprietary firmware and emulator dependency.
+patches/
+firmware/rev4_rores/
+firmware/user_mod_rores_*/
+runtime/_deps/

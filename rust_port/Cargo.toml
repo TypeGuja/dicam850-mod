@@ -6,3 +6,10 @@ description = "Sony IMX386 sensor driver ported from DiCam850 rev4 firmware (unp
 
 [lib]
 path = "src/lib.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false

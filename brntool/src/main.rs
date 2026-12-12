@@ -33,6 +33,16 @@ fn main() {
                 println!("  {:>9}  {}", f.size, name);
             }
         }
+        Some("layout") if a.len() == 2 => {
+            let b = parse(&a[1]);
+            let h = b.header();
+            println!("data @ {:#x}, main @ {:#x}, cluster size 512", b.data_off, h.main_off);
+            for (name, f) in b.files() {
+                let first = f.clusters.first().copied().unwrap_or(0);
+                let last = f.clusters.last().copied().unwrap_or(0);
+                println!("{:5}..{:5}  {:8}  {}", first, last, f.size, name);
+            }
+        }
         Some("verify") if a.len() == 2 => {
             let b = parse(&a[1]);
             if b.checksum_valid() {
@@ -106,7 +116,7 @@ fn main() {
             println!("checksum fixed -> {}", a[2]);
         }
         _ => {
-            eprintln!("usage:\n  brntool info|verify <in.BRN>\n  brntool unpack <in.BRN> <dir>\n  brntool replace <in.BRN> <res_path> <file> <out.BRN>\n  brntool read-va <in.BRN> <0xVA> <len>\n  brntool patch-va <in.BRN> <0xVA> \"<hex bytes>\" <out.BRN>\n  brntool fix <in.BRN> <out.BRN>");
+            eprintln!("usage:\n  brntool info|layout|verify <in.BRN>\n  brntool unpack <in.BRN> <dir>\n  brntool replace <in.BRN> <res_path> <file> <out.BRN>\n  brntool read-va <in.BRN> <0xVA> <len>\n  brntool patch-va <in.BRN> <0xVA> \"<hex bytes>\" <out.BRN>\n  brntool fix <in.BRN> <out.BRN>");
             exit(2);
         }
     }
